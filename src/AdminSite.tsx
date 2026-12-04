@@ -743,7 +743,7 @@ function AdminDashboard({
     }
   }
 
-  async function archiveProduct(product: Product) {
+  async function deleteProduct(product: Product) {
     if (busyId) return;
 
     setBusyId(product.id);
@@ -751,37 +751,25 @@ function AdminDashboard({
     setNotice('');
 
     try {
-      await request(
-        `/api/products?id=${encodeURIComponent(product.id)}`,
+      const result = await request<{ id: string; deleted: boolean }>(
+        `/api/admin/delete-product?id=${encodeURIComponent(product.id)}`,
         { method: 'DELETE' },
-        true,
       );
+      if (result?.id !== product.id || result.deleted !== true) {
+        throw new Error('The FIDA API did not confirm permanent deletion.');
+      }
 
-      setProducts(current =>
-        current.map(item =>
-          item.id === product.id
-            ? { ...item, published: 0, deleted: 1 }
-            : item,
-        ),
-      );
-
+      setProducts(current => current.filter(item => item.id !== product.id));
+      setNotice(`“${product.name}” was permanently deleted.`);
       void refreshCategories();
-      let refreshed: Product[];
+
       try {
-        refreshed = await loadProducts();
+        await loadProducts();
       } catch (reason) {
-        throw new Error(`The API accepted the archive request, but the catalogue could not refresh. ${errorMessage(reason, '')}`);
+        setError(`The product was deleted, but the catalogue could not refresh. ${errorMessage(reason, '')}`);
       }
-      if (!refreshed.some(item => item.id === product.id && item.deleted === 1)) {
-        throw new Error('The backend did not return this product as archived. Check that the deployed API supports recoverable product deletion.');
-      }
-      setNotice('Product archived. Restore it from the Archived tab.');
     } catch (reason) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : 'Could not archive the product.',
-      );
+      setError(errorMessage(reason, 'Could not delete the product.'));
     } finally {
       setBusyId('');
     }
@@ -1325,17 +1313,15 @@ function AdminDashboard({
                               </button>
                             )}
 
-                            {product.deleted !== 1 && (
-                              <button
-                                className="is-danger"
-                                title="Archive product"
-                                aria-label={`Archive ${product.name}`}
-                                disabled={productActionsBusy}
-                                onClick={() => setConfirmation({ kind: 'product', item: product })}
-                              >
-                                <Trash2 size={16} />
-                              </button>
-                            )}
+                            <button
+                              className="is-danger"
+                              title="Delete product permanently"
+                              aria-label={`Delete ${product.name}`}
+                              disabled={productActionsBusy}
+                              onClick={() => setConfirmation({ kind: 'product', item: product })}
+                            >
+                              <Trash2 size={16} />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -1885,11 +1871,11 @@ function AdminDashboard({
             <header className="admin-editor-header">
               <div>
                 <h2 id="admin-confirm-title">
-                  {confirmation.kind === 'product' ? 'Archive product?' : 'Delete category?'}
+                  {confirmation.kind === 'product' ? 'Delete product permanently?' : 'Delete category?'}
                 </h2>
                 <p>
                   {confirmation.kind === 'product'
-                    ? `“${confirmation.item.name}” will be hidden from the storefront. You can restore it as a draft.`
+                    ? `“${confirmation.item.name}” will be permanently deleted from the database. This cannot be undone.`
                     : `“${confirmation.item.name}” will be removed from the category list and the storefront.`}
                 </p>
               </div>
@@ -1907,11 +1893,11 @@ function AdminDashboard({
                 className="admin-primary-button"
                 onClick={() => {
                   setConfirmation(null);
-                  if (confirmation.kind === 'product') void archiveProduct(confirmation.item);
+                  if (confirmation.kind === 'product') void deleteProduct(confirmation.item);
                   else void deleteCategory(confirmation.item);
                 }}
               >
-                {confirmation.kind === 'product' ? 'Archive product' : 'Delete category'}
+                {confirmation.kind === 'product' ? 'Delete permanently' : 'Delete category'}
               </button>
             </footer>
           </section>
