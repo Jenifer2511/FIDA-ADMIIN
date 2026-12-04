@@ -977,13 +977,30 @@
 
 .admin-modal-backdrop {
   position: fixed;
-  z-index: 30;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 22px;
+  border: 0;
+  color: inherit;
+  background: transparent;
+}
+
+.admin-modal-backdrop[open] {
   display: grid;
   place-items: center;
-  padding: 22px;
+}
+
+.admin-modal-backdrop::backdrop {
   background: rgba(35, 21, 18, 0.53);
   backdrop-filter: blur(5px);
+}
+
+.admin-confirm-modal {
+  max-width: 440px;
 }
 
 .admin-editor-modal {
@@ -1118,9 +1135,13 @@
 
 .admin-toggle > input {
   position: absolute;
-  width: 1px;
-  height: 1px;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   opacity: 0;
+  cursor: pointer;
 }
 
 .admin-toggle-track {
@@ -1229,13 +1250,22 @@
   font-weight: 650;
 }
 
+.admin-upload-button {
+  position: relative;
+}
+
+.admin-upload-button:focus-within,
 .admin-upload-button:hover {
   border-color: #c1a17c;
   background: #fff;
 }
 
 .admin-upload-button input {
-  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
 }
 
 .admin-upload-file {
@@ -1565,7 +1595,7 @@
     line-height: 1.6;
   }
 
-  .admin-modal-backdrop {
+  .admin-modal-backdrop[open]:not(.admin-confirm-backdrop) {
     align-items: end;
     padding: 0;
   }

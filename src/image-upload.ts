@@ -10,16 +10,20 @@ export async function prepareImage(file: File): Promise<File> {
   if (!file.size || file.size > MAX_SOURCE_BYTES) {
     throw new Error('Choose a non-empty image no larger than 10 MB.');
   }
-  if (file.size <= MAX_IMAGE_BYTES) return file;
   // Preserve GIF/AVIF animations; ask for a smaller original rather than flattening them.
-  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type.toLowerCase())) {
+  if (file.size > MAX_IMAGE_BYTES && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type.toLowerCase())) {
     throw new Error('GIF and AVIF files must be no larger than 2 MB.');
   }
   const objectUrl = URL.createObjectURL(file);
   try {
     const image = new Image();
     image.src = objectUrl;
-    await image.decode();
+    try {
+      await image.decode();
+    } catch {
+      throw new Error('The selected file could not be opened as an image. Choose a valid photo.');
+    }
+    if (file.size <= MAX_IMAGE_BYTES) return file;
     const scale = Math.min(1, 2400 / Math.max(image.naturalWidth, image.naturalHeight));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));

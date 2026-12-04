@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowDownToLine,
   ArrowLeft,
@@ -49,13 +49,15 @@ type Category = { id: string; name: string; parent: 'women' | 'accessories'; pro
 
 const TOKEN_KEY = 'fida_admin_session';
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || ''
-).replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const configurationError = !API_BASE_URL || !/^https?:\/\/[^/]+$/i.test(API_BASE_URL) ||
+  API_BASE_URL === 'https://your-storefront-domain.example'
+  ? 'Set VITE_API_BASE_URL to the FIDA storefront backend origin, then rebuild the admin site.'
+  : '';
 
 const STOREFRONT_URL = (
   import.meta.env.VITE_STOREFRONT_URL || API_BASE_URL
-).replace(/\/$/, '');
+).trim().replace(/\/+$/, '');
 
 const apiUrl = (path: string) =>
   `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
@@ -109,30 +111,119 @@ function toDraft(product?: Product): ProductDraft {
   };
 }
 
-async function readResponse<T>(response: Response): Promise<T> {
-  const data = (await response.json().catch(() => ({}))) as {
-    error?: unknown;
-  } & T;
+function errorMessage(reason: unknown, fallback: string) {
+  return reason instanceof Error ? reason.message : fallback;
+}
+
+async function readResponse<T>(response: Response, allowEmpty = false): Promise<T> {
+  const body = await response.text();
+  let data: unknown;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    if (response.ok) {
+      if (!body.trim() && allowEmpty) return undefined as T;
+      throw new Error('The FIDA API did not return JSON. Check the backend URL and deployment.');
+    }
+  }
 
   if (!response.ok) {
-    const value = (data as { error?: unknown }).error;
-
+    if (response.status === 405) {
+      throw new Error('The deployed FIDA API does not support this action (HTTP 405). Check the backend deployment.');
+    }
+    const detail = data && typeof data === 'object' && 'error' in data ? data.error : undefined;
     const message =
-      typeof value === 'string'
-        ? value
-        : value &&
-            typeof value === 'object' &&
-            'message' in value &&
-            typeof value.message === 'string'
-          ? value.message
+      typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string'
+          ? detail.message
           : response.status === 413
             ? 'This image is too large to upload. Choose a smaller photo.'
-            : `Request failed (${response.status}).`;
-
+            : `The FIDA API request failed (HTTP ${response.status}).`;
     throw new Error(message);
   }
 
   return data as T;
+}
+
+function readList<T>(data: unknown, read: (item: unknown) => T, name: string) {
+  if (!Array.isArray(data)) throw new Error(`The FIDA API did not return a list of ${name}.`);
+  return data.map(read);
+}
+
+function normalizeFlag(value: unknown): number {
+  return value === true || value === 1 || value === '1' || value === 'true' ? 1 : 0;
+}
+
+function readProduct(data: unknown): Product {
+  const product = data as Partial<Product> | null;
+  if (typeof product?.id !== 'string' || !product.id ||
+      typeof product.name !== 'string' || typeof product.category !== 'string') {
+    throw new Error('The FIDA API returned an invalid product.');
+  }
+  return {
+    ...product,
+    id: product.id,
+    name: product.name,
+    category: product.category,
+    description: product.description ?? '',
+    image: product.image ?? '',
+    price: product.price ?? '',
+    featured: normalizeFlag(product.featured),
+    published: normalizeFlag(product.published),
+    deleted: normalizeFlag(product.deleted),
+  };
+}
+
+function readCategory(data: unknown): Category {
+  const category = data as Partial<Category> | null;
+  if (typeof category?.id !== 'string' || !category.id ||
+      typeof category.name !== 'string' ||
+      (category.parent !== 'women' && category.parent !== 'accessories')) {
+    throw new Error('The FIDA API returned an invalid category.');
+  }
+  const productCount = Number(category.product_count ?? 0);
+  if (!Number.isSafeInteger(productCount) || productCount < 0) {
+    throw new Error('The FIDA API returned an invalid category product count.');
+  }
+  return { id: category.id, name: category.name, parent: category.parent, product_count: productCount };
+}
+
+function AdminDialog({
+  titleId,
+  onDismiss,
+  children,
+  compact = false,
+}: {
+  titleId: string;
+  onDismiss: () => void;
+  children: ReactNode;
+  compact?: boolean;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={`admin-modal-backdrop${compact ? ' admin-confirm-backdrop' : ''}`}
+      aria-labelledby={titleId}
+      onCancel={event => {
+        event.preventDefault();
+        event.stopPropagation();
+        onDismiss();
+      }}
+      onMouseDown={event => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      {children}
+    </dialog>
+  );
 }
 
 export function AdminSite() {
@@ -144,283 +235,19 @@ export function AdminSite() {
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [products, setProducts] = useState<Product[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [dbConnected, setDbConnected] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [categorySaving, setCategorySaving] = useState(false);
-  const [busyId, setBusyId] = useState('');
-  const [view, setView] = useState<View>('all');
-  const [search, setSearch] = useState('');
-  const [editing, setEditing] = useState<Product | null>(null);
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [categoryEditorOpen, setCategoryEditorOpen] = useState(false);
-  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
-  const [categoryName, setCategoryName] = useState('');
-  const [categoryParent, setCategoryParent] = useState<Category['parent']>('women');
-  const [categoryError, setCategoryError] = useState('');
-  const [draft, setDraft] = useState<ProductDraft>(emptyDraft);
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imagePreview, setImagePreview] = useState('');
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [error, setError] = useState(configurationError);
   const [loginBusy, setLoginBusy] = useState(false);
 
-  useEffect(() => {
-    if (!API_BASE_URL) {
-      setError(
-        'Admin API is not configured. Set VITE_API_BASE_URL to your FIDA backend API origin, rebuild, and redeploy this admin site.',
-      );
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!imageFile) {
-      setImagePreview(
-        draft.image ? productImageUrl(draft.image) : '',
-      );
-      return;
-    }
-
-    const url = URL.createObjectURL(imageFile);
-    setImagePreview(url);
-
-    return () => URL.revokeObjectURL(url);
-  }, [imageFile, draft.image]);
-
-  useEffect(() => {
-    if (!token) {
-      setProducts([]);
-      setCategories([]);
-      setDbConnected(false);
-      return;
-    }
-
-    let active = true;
-    setLoading(true);
-
-    fetch(apiUrl('/api/products?admin=1'), {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
-      },
-      cache: 'no-store',
-    })
-      .then(readResponse<Product[]>)
-      .then(data => {
-        if (active) {
-          setProducts(data);
-          setError('');
-          setDbConnected(true);
-        }
-      })
-      .catch(reason => {
-        if (!active) return;
-
-        const message =
-          reason instanceof Error
-            ? reason.message
-            : 'Could not load products.';
-
-        setError(message);
-        setDbConnected(false);
-
-        if (/session is invalid|session.*expired/i.test(message)) {
-          clearSession();
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-
-    // The catalogue refreshes when the session changes and after mutations.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
-
-  useEffect(() => {
-    if (!token) return;
-
-    let active = true;
-    fetch(apiUrl('/api/categories'), { cache: 'no-store' })
-      .then(readResponse<Category[]>)
-      .then(data => {
-        if (active) setCategories(data);
-      })
-      .catch(reason => {
-        if (active) {
-          setCategoryError(
-            reason instanceof Error
-              ? reason.message
-              : 'Could not load categories.',
-          );
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [token]);
-
-  function clearSession() {
+  function clearSession(expiredToken: string, message: string) {
+    if (sessionStorage.getItem(TOKEN_KEY) !== expiredToken) return;
     sessionStorage.removeItem(TOKEN_KEY);
+    setError(message);
     setToken('');
-    setProducts([]);
-    setCategories([]);
-    setDbConnected(false);
-  }
-
-  async function request<T>(
-    url: string,
-    init: RequestInit = {},
-  ): Promise<T> {
-    const response = await fetch(url, {
-      ...init,
-      headers: {
-        Accept: 'application/json',
-        ...(init.body
-          ? { 'Content-Type': 'application/json' }
-          : {}),
-        ...(init.headers || {}),
-        Authorization: `Bearer ${token}`,
-      },
-      cache: 'no-store',
-    });
-
-    try {
-      return await readResponse<T>(response);
-    } catch (reason) {
-      if (response.status === 401) clearSession();
-      throw reason;
-    }
-  }
-
-  async function loadProducts() {
-    try {
-      const data = await request<Product[]>(
-        apiUrl('/api/products?admin=1'),
-      );
-
-      setProducts(data);
-      setDbConnected(true);
-    } catch (reason) {
-      setDbConnected(false);
-      throw reason;
-    }
-  }
-
-  async function saveCategory(
-    event: FormEvent<HTMLFormElement>,
-  ) {
-    event.preventDefault();
-    setCategorySaving(true);
-    setCategoryError('');
-    setError('');
-
-    try {
-      const category = await request<Category>(
-        editingCategory
-          ? apiUrl(`/api/categories?id=${encodeURIComponent(editingCategory.id)}`)
-          : apiUrl('/api/categories'),
-        {
-          method: editingCategory ? 'PUT' : 'POST',
-          body: JSON.stringify({
-            name: categoryName.trim(),
-            parent: categoryParent,
-          }),
-        },
-      );
-
-      setCategories(current => {
-        const next = editingCategory
-          ? current.map(item => item.id === category.id ? category : item)
-          : [...current, category];
-        return next.sort((a, b) =>
-          a.parent.localeCompare(b.parent) || a.name.localeCompare(b.name),
-        );
-      });
-      setCategoryName('');
-      setEditingCategory(null);
-      setNotice(
-        `“${category.name}” ${editingCategory ? 'updated' : 'added'} under ${
-          category.parent === 'women'
-            ? 'Women’s Wear'
-            : 'Accessories'
-        }.`,
-      );
-      if (editingCategory) {
-        try {
-          await loadProducts();
-        } catch (refreshReason) {
-          const detail =
-            refreshReason instanceof Error
-              ? refreshReason.message
-              : 'Unknown refresh error.';
-          setError(
-            `The category was updated, but the product list could not refresh: ${detail}`,
-          );
-        }
-      }
-    } catch (reason) {
-      setCategoryError(
-        reason instanceof Error
-          ? reason.message
-          : 'Could not save the category.',
-      );
-    } finally {
-      setCategorySaving(false);
-    }
-  }
-
-  function openCategoryEditor(category?: Category) {
-    setEditingCategory(category || null);
-    setCategoryName(category?.name || '');
-    setCategoryParent(category?.parent || 'women');
-    setCategoryError('');
-    setCategoryEditorOpen(true);
-  }
-
-  async function deleteCategory(category: Category) {
-    if (category.product_count > 0) {
-      setCategoryError(
-        'Move all products to another category before deleting this category.',
-      );
-      return;
-    }
-
-    if (!window.confirm(`Delete the “${category.name}” category?`)) {
-      return;
-    }
-
-    setCategoryError('');
-    try {
-      await request(
-        apiUrl(`/api/categories?id=${encodeURIComponent(category.id)}`),
-        { method: 'DELETE' },
-      );
-      setCategories(current =>
-        current.filter(item => item.id !== category.id),
-      );
-      if (editingCategory?.id === category.id) {
-        setEditingCategory(null);
-        setCategoryName('');
-      }
-      setNotice(`“${category.name}” category deleted.`);
-    } catch (reason) {
-      setCategoryError(
-        reason instanceof Error
-          ? reason.message
-          : 'Could not delete the category.',
-      );
-    }
   }
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (loginBusy || configurationError) return;
     setLoginBusy(true);
     setError('');
 
@@ -439,12 +266,12 @@ export function AdminSite() {
         response,
       );
 
+      if (typeof result?.token !== 'string' || !result.token.trim()) {
+        throw new Error('The sign-in endpoint did not return an admin session.');
+      }
       sessionStorage.setItem(TOKEN_KEY, result.token);
       setToken(result.token);
       setPassword('');
-      setNotice(
-        'Signed in. Product changes will sync to the storefront.',
-      );
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -456,10 +283,324 @@ export function AdminSite() {
     }
   }
 
+  if (token) {
+    return <AdminDashboard key={token} token={token} onSignOut={clearSession} />;
+  }
+
+  return (
+    <main className="admin-login-page">
+      <a
+        className="admin-back-link"
+        href={storefrontUrl('/')}
+      >
+        <ArrowLeft size={16} />
+        Return to FIDA
+      </a>
+
+      <section className="admin-login-card">
+        <a
+          className="admin-mark"
+          href={storefrontUrl('/')}
+          aria-label="FIDA home"
+        >
+          FIDA
+          <span>STUDIO</span>
+        </a>
+
+        <div className="admin-login-icon">
+          <ShieldCheck size={23} />
+        </div>
+
+        <p className="admin-kicker">PRIVATE WORKSPACE</p>
+
+        <h1>
+          Welcome <em>back.</em>
+        </h1>
+
+        <p className="admin-login-intro">
+          Sign in to manage the FIDA collection, product
+          imagery and publication status.
+        </p>
+
+        {error && (
+          <div className="admin-alert" role="alert">
+            <CircleAlert size={17} />
+            {error}
+          </div>
+        )}
+
+        <form
+          className="admin-login-form"
+          onSubmit={signIn}
+        >
+          <label>
+            Admin username
+            <input
+              autoComplete="username"
+              value={username}
+              onChange={event =>
+                setUsername(event.target.value)
+              }
+              required
+            />
+          </label>
+
+          <label>
+            Password
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={event =>
+                setPassword(event.target.value)
+              }
+              required
+            />
+          </label>
+
+          <button
+            className="admin-primary-button"
+            type="submit"
+            disabled={loginBusy || Boolean(configurationError)}
+          >
+            {loginBusy ? 'Signing in…' : 'Sign in securely'}
+            <ArrowRight size={17} />
+          </button>
+        </form>
+
+        <div className="admin-security-note">
+          <ShieldCheck size={14} />
+          Protected admin session · 8-hour expiry
+        </div>
+      </section>
+
+      <p className="admin-login-foot">
+        FIDA · Fashions &amp; Lifestyles
+      </p>
+    </main>
+  );
+}
+
+function AdminDashboard({
+  token,
+  onSignOut,
+}: {
+  token: string;
+  onSignOut: (token: string, message: string) => void;
+}) {
+  const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const [categoriesLoaded, setCategoriesLoaded] = useState(false);
+  const [dbConnected, setDbConnected] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [categorySaving, setCategorySaving] = useState(false);
+  const [busyId, setBusyId] = useState('');
+  const [view, setView] = useState<View>('all');
+  const [search, setSearch] = useState('');
+  const [editing, setEditing] = useState<Product | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [categoryEditorOpen, setCategoryEditorOpen] = useState(false);
+  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
+  const [categoryName, setCategoryName] = useState('');
+  const [categoryParent, setCategoryParent] = useState<Category['parent']>('women');
+  const [categoryError, setCategoryError] = useState('');
+  const [draft, setDraft] = useState<ProductDraft>(emptyDraft);
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [brokenPreview, setBrokenPreview] = useState('');
+  const [imagePreview, setImagePreview] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [categoryNotice, setCategoryNotice] = useState('');
+  const [confirmation, setConfirmation] = useState<
+    { kind: 'product'; item: Product } | { kind: 'category'; item: Category } | null
+  >(null);
+
+  useEffect(() => {
+    if (!imageFile) {
+      setImagePreview(
+        draft.image ? productImageUrl(draft.image) : '',
+      );
+      return;
+    }
+
+    const url = URL.createObjectURL(imageFile);
+    setImagePreview(url);
+
+    return () => URL.revokeObjectURL(url);
+  }, [imageFile, draft.image]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refreshProducts(controller.signal);
+    void refreshCategories(controller.signal);
+    return () => controller.abort();
+  }, []);
+
+  async function request<T>(
+    path: string,
+    init: RequestInit = {},
+    allowEmpty = false,
+  ): Promise<T> {
+    const response = await fetch(apiUrl(path), {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${token}`,
+      },
+      cache: 'no-store',
+    });
+
+    if (response.status === 401 && !init.signal?.aborted) {
+      onSignOut(token, 'Your session expired. Sign in again to continue.');
+    }
+    return readResponse<T>(response, allowEmpty);
+  }
+
+  async function loadProducts(signal?: AbortSignal) {
+    try {
+      const data = await request<unknown>('/api/products?admin=1', { signal });
+      const refreshed = readList(data, readProduct, 'products');
+      if (!signal?.aborted) {
+        setProducts(refreshed);
+        setDbConnected(true);
+      }
+      return refreshed;
+    } catch (reason) {
+      if (!signal?.aborted) setDbConnected(false);
+      throw reason;
+    }
+  }
+
+  async function refreshProducts(signal?: AbortSignal) {
+    setLoading(true);
+    setError('');
+    try {
+      await loadProducts(signal);
+    } catch (reason) {
+      if (!signal?.aborted) setError(errorMessage(reason, 'Could not load products.'));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }
+
+  async function refreshCategories(signal?: AbortSignal) {
+    setCategoriesLoading(true);
+    setCategoryError('');
+    setCategoriesLoaded(false);
+    try {
+      const response = await fetch(apiUrl('/api/categories'), { cache: 'no-store', signal });
+      const data = await readResponse<unknown>(response);
+      const refreshed = readList(data, readCategory, 'categories');
+      if (!signal?.aborted) {
+        setCategories(refreshed);
+        setCategoriesLoaded(true);
+      }
+      return refreshed;
+    } catch (reason) {
+      if (!signal?.aborted) {
+        setCategoryError(errorMessage(reason, 'Could not load categories.'));
+      }
+    } finally {
+      if (!signal?.aborted) setCategoriesLoading(false);
+    }
+  }
+
+  async function saveCategory(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (categorySaving || categoriesLoading) return;
+
+    const name = categoryName.trim();
+    if (!name) {
+      setCategoryError('Enter a category name.');
+      return;
+    }
+
+    setCategorySaving(true);
+    setCategoryError('');
+    setCategoryNotice('');
+    try {
+      const path = editingCategory
+        ? `/api/categories?id=${encodeURIComponent(editingCategory.id)}`
+        : '/api/categories';
+      const category = readCategory(await request<unknown>(path, {
+        method: editingCategory ? 'PUT' : 'POST',
+        body: JSON.stringify({ name, parent: categoryParent }),
+      }));
+
+      setCategories(current => [
+        ...current.filter(item => item.id !== (editingCategory?.id ?? category.id)),
+        category,
+      ].sort((a, b) => a.parent.localeCompare(b.parent) || a.name.localeCompare(b.name)));
+      setCategoryName('');
+      setCategoryParent('women');
+      setEditingCategory(null);
+      setCategoryNotice(`“${category.name}” ${editingCategory ? 'updated' : 'added'}.`);
+
+      if (editingCategory) {
+        try {
+          await loadProducts();
+        } catch (reason) {
+          setError(`The category was updated, but the product list could not refresh. ${errorMessage(reason, '')}`);
+        }
+      }
+    } catch (reason) {
+      setCategoryError(errorMessage(reason, 'Could not save the category.'));
+    } finally {
+      setCategorySaving(false);
+    }
+  }
+
+  function openCategoryEditor(category?: Category) {
+    setEditingCategory(category ?? null);
+    setCategoryName(category?.name ?? '');
+    setCategoryParent(category?.parent ?? 'women');
+    setCategoryNotice('');
+    if (categoriesLoaded) setCategoryError('');
+    setCategoryEditorOpen(true);
+  }
+
+  async function deleteCategory(category: Category) {
+    if (categorySaving || category.product_count > 0) return;
+
+    setCategorySaving(true);
+    setCategoryError('');
+    setCategoryNotice('');
+    try {
+      await request(
+        `/api/categories?id=${encodeURIComponent(category.id)}`,
+        { method: 'DELETE' },
+        true,
+      );
+
+      const refreshed = await refreshCategories();
+      if (!refreshed) return;
+      if (refreshed.some(item => item.id === category.id)) {
+        throw new Error('The category is still listed by the FIDA API. Check the backend deployment.');
+      }
+      if (editingCategory?.id === category.id) {
+        setEditingCategory(null);
+        setCategoryName('');
+        setCategoryParent('women');
+      }
+      setCategoryNotice(`“${category.name}” category deleted.`);
+    } catch (reason) {
+      setCategoryError(errorMessage(reason, 'Could not delete the category.'));
+    } finally {
+      setCategorySaving(false);
+    }
+  }
+
   function openNewProduct() {
     setEditing(null);
-    setDraft(emptyDraft());
+    const category = availableCategories.includes('Lehengas')
+      ? 'Lehengas'
+      : availableCategories[0] ?? '';
+    setDraft({ ...emptyDraft(), category });
     setImageFile(null);
+    setBrokenPreview('');
     setError('');
     setNotice('');
     setEditorOpen(true);
@@ -469,6 +610,7 @@ export function AdminSite() {
     setEditing(product);
     setDraft(toDraft(product));
     setImageFile(null);
+    setBrokenPreview('');
     setError('');
     setNotice('');
     setEditorOpen(true);
@@ -489,8 +631,6 @@ export function AdminSite() {
 
   function chooseImage(file?: File) {
     if (!file) return;
-
-    setImageFile(null);
 
     if (
       !SUPPORTED_IMAGE_TYPES.includes(file.type.toLowerCase())
@@ -519,6 +659,7 @@ export function AdminSite() {
     }
 
     setError('');
+    setBrokenPreview('');
     setImageFile(file);
   }
 
@@ -527,6 +668,7 @@ export function AdminSite() {
   ) {
     event.preventDefault();
 
+    if (saving || categoriesLoading) return;
     if (!draft.name.trim() || !draft.category.trim()) {
       setError('Enter a product name and category.');
       return;
@@ -543,6 +685,7 @@ export function AdminSite() {
 
       const body = {
         ...draft,
+        name: draft.name.trim(),
         image: draft.image.trim(),
         ...(preparedImage
           ? {
@@ -554,15 +697,13 @@ export function AdminSite() {
       };
 
       const url = editing
-        ? apiUrl(
-            `/api/products?id=${encodeURIComponent(editing.id)}`,
-          )
-        : apiUrl('/api/products');
+        ? `/api/products?id=${encodeURIComponent(editing.id)}`
+        : '/api/products';
 
-      const savedProduct = await request<Product>(url, {
+      const savedProduct = readProduct(await request<unknown>(url, {
         method: editing ? 'PUT' : 'POST',
         body: JSON.stringify(body),
-      });
+      }));
 
       closeEditor();
 
@@ -576,11 +717,8 @@ export function AdminSite() {
           : [savedProduct, ...current],
       );
 
-      setNotice(
-        editing
-          ? 'Product updated and synced to the storefront.'
-          : 'Product added and synced to the storefront.',
-      );
+      setNotice(editing ? 'Product updated.' : 'Product added.');
+      void refreshCategories();
 
       try {
         await loadProducts();
@@ -606,11 +744,7 @@ export function AdminSite() {
   }
 
   async function archiveProduct(product: Product) {
-    const confirmed = window.confirm(
-      `Archive “${product.name}”? It will disappear from the public collection, but remain recoverable in the admin.`,
-    );
-
-    if (!confirmed) return;
+    if (busyId) return;
 
     setBusyId(product.id);
     setError('');
@@ -618,10 +752,9 @@ export function AdminSite() {
 
     try {
       await request(
-        apiUrl(
-          `/api/products?id=${encodeURIComponent(product.id)}`,
-        ),
+        `/api/products?id=${encodeURIComponent(product.id)}`,
         { method: 'DELETE' },
+        true,
       );
 
       setProducts(current =>
@@ -632,22 +765,17 @@ export function AdminSite() {
         ),
       );
 
-      setNotice(
-        'Product archived. The storefront has been updated.',
-      );
-
+      void refreshCategories();
+      let refreshed: Product[];
       try {
-        await loadProducts();
-      } catch (refreshReason) {
-        const detail =
-          refreshReason instanceof Error
-            ? refreshReason.message
-            : 'Unknown refresh error.';
-
-        setError(
-          `The product was archived, but the catalogue could not refresh: ${detail}`,
-        );
+        refreshed = await loadProducts();
+      } catch (reason) {
+        throw new Error(`The API accepted the archive request, but the catalogue could not refresh. ${errorMessage(reason, '')}`);
       }
+      if (!refreshed.some(item => item.id === product.id && item.deleted === 1)) {
+        throw new Error('The backend did not return this product as archived. Check that the deployed API supports recoverable product deletion.');
+      }
+      setNotice('Product archived. Restore it from the Archived tab.');
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -660,15 +788,14 @@ export function AdminSite() {
   }
 
   async function restoreProduct(product: Product) {
+    if (busyId) return;
     setBusyId(product.id);
     setError('');
     setNotice('');
 
     try {
-      const restoredProduct = await request<Product>(
-        apiUrl(
-          `/api/products?id=${encodeURIComponent(product.id)}`,
-        ),
+      const restoredProduct = readProduct(await request<unknown>(
+        `/api/products?id=${encodeURIComponent(product.id)}`,
         {
           method: 'PUT',
           body: JSON.stringify({
@@ -677,7 +804,11 @@ export function AdminSite() {
             published: false,
           }),
         },
-      );
+      ));
+      if (restoredProduct.deleted || restoredProduct.published) {
+        throw new Error('The FIDA API did not return the product as a restored draft.');
+      }
+      void refreshCategories();
 
       setProducts(current =>
         current.map(item =>
@@ -754,108 +885,19 @@ export function AdminSite() {
       }),
     [products, search, view],
   );
-  const availableCategories = Array.from(
-    new Set([
-      ...categorySuggestions,
-      ...categories.map(category => category.name),
-      ...products.map(product => product.category),
-    ]),
-  );
+  const availableCategories = Array.from(new Set(
+    categoriesLoaded
+      ? categories.map(category => category.name)
+      : [...categorySuggestions, ...products.map(product => product.category)],
+  ));
 
-  if (!token) {
-    return (
-      <main className="admin-login-page">
-        <a
-          className="admin-back-link"
-          href={storefrontUrl('/')}
-        >
-          <ArrowLeft size={16} />
-          Return to FIDA
-        </a>
-
-        <section className="admin-login-card">
-          <a
-            className="admin-mark"
-            href={storefrontUrl('/')}
-            aria-label="FIDA home"
-          >
-            FIDA
-            <span>STUDIO</span>
-          </a>
-
-          <div className="admin-login-icon">
-            <ShieldCheck size={23} />
-          </div>
-
-          <p className="admin-kicker">PRIVATE WORKSPACE</p>
-
-          <h1>
-            Welcome <em>back.</em>
-          </h1>
-
-          <p className="admin-login-intro">
-            Sign in to manage the FIDA collection, product
-            imagery and publication status.
-          </p>
-
-          {error && (
-            <div className="admin-alert" role="alert">
-              <CircleAlert size={17} />
-              {error}
-            </div>
-          )}
-
-          <form
-            className="admin-login-form"
-            onSubmit={signIn}
-          >
-            <label>
-              Admin username
-              <input
-                autoComplete="username"
-                value={username}
-                onChange={event =>
-                  setUsername(event.target.value)
-                }
-                required
-              />
-            </label>
-
-            <label>
-              Password
-              <input
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={event =>
-                  setPassword(event.target.value)
-                }
-                required
-              />
-            </label>
-
-            <button
-              className="admin-primary-button"
-              type="submit"
-              disabled={loginBusy}
-            >
-              {loginBusy ? 'Signing in…' : 'Sign in securely'}
-              <ArrowRight size={17} />
-            </button>
-          </form>
-
-          <div className="admin-security-note">
-            <ShieldCheck size={14} />
-            Protected admin session · 8-hour expiry
-          </div>
-        </section>
-
-        <p className="admin-login-foot">
-          FIDA · Fashions &amp; Lifestyles
-        </p>
-      </main>
-    );
-  }
+  const productActionsBusy = loading || saving || Boolean(busyId);
+  const dismissEditor = () => {
+    if (!saving) closeEditor();
+  };
+  const dismissCategories = () => {
+    if (!categorySaving) setCategoryEditorOpen(false);
+  };
 
   return (
     <main className="admin-shell">
@@ -904,9 +946,7 @@ export function AdminSite() {
           <button
             className="admin-logout"
             onClick={() => {
-              clearSession();
-              setNotice('');
-              setError('');
+              onSignOut(token, '');
             }}
           >
             <LogOut size={16} />
@@ -936,6 +976,7 @@ export function AdminSite() {
             <button
               className="admin-secondary-button"
               onClick={() => openCategoryEditor()}
+              disabled={productActionsBusy}
             >
               <Tags size={16} />
               Manage categories
@@ -944,6 +985,7 @@ export function AdminSite() {
             <button
               className="admin-primary-button admin-add-button"
               onClick={openNewProduct}
+              disabled={productActionsBusy || categoriesLoading}
             >
               <Plus size={17} />
               Add product
@@ -969,7 +1011,7 @@ export function AdminSite() {
             </div>
           </div>
 
-          {error && (
+          {error && !editorOpen && (
             <div
               className="admin-alert admin-alert-wide"
               role="alert"
@@ -1151,6 +1193,13 @@ export function AdminSite() {
                 <div className="admin-loader" />
                 <p>Loading your catalogue…</p>
               </div>
+            ) : !dbConnected && !products.length ? (
+              <div className="admin-table-empty">
+                <p>Could not load the catalogue.</p>
+                <button className="admin-secondary-button" onClick={() => void refreshProducts()}>
+                  Retry catalogue
+                </button>
+              </div>
             ) : filteredProducts.length ? (
               <div className="admin-table-scroll">
                 <table className="admin-product-table">
@@ -1176,6 +1225,7 @@ export function AdminSite() {
                         <td>
                           <div className="admin-product-cell">
                             <img
+                              key={product.image}
                               src={productImageUrl(
                                 product.image,
                               )}
@@ -1251,9 +1301,7 @@ export function AdminSite() {
                               <button
                                 title="Restore as draft"
                                 aria-label={`Restore ${product.name}`}
-                                disabled={
-                                  busyId === product.id
-                                }
+                                disabled={productActionsBusy}
                                 onClick={() =>
                                   void restoreProduct(
                                     product,
@@ -1268,6 +1316,7 @@ export function AdminSite() {
                               <button
                                 title="Edit product"
                                 aria-label={`Edit ${product.name}`}
+                                disabled={productActionsBusy || categoriesLoading}
                                 onClick={() =>
                                   openEditProduct(product)
                                 }
@@ -1281,14 +1330,8 @@ export function AdminSite() {
                                 className="is-danger"
                                 title="Archive product"
                                 aria-label={`Archive ${product.name}`}
-                                disabled={
-                                  busyId === product.id
-                                }
-                                onClick={() =>
-                                  void archiveProduct(
-                                    product,
-                                  )
-                                }
+                                disabled={productActionsBusy}
+                                onClick={() => setConfirmation({ kind: 'product', item: product })}
                               >
                                 <Trash2 size={16} />
                               </button>
@@ -1324,6 +1367,7 @@ export function AdminSite() {
                   <button
                     className="admin-secondary-button"
                     onClick={openNewProduct}
+                    disabled={productActionsBusy || categoriesLoading}
                   >
                     <Plus size={16} />
                     Add your first product
@@ -1363,21 +1407,8 @@ export function AdminSite() {
       </section>
 
       {editorOpen && (
-        <div
-          className="admin-modal-backdrop"
-          role="presentation"
-          onMouseDown={event => {
-            if (event.target === event.currentTarget) {
-              closeEditor();
-            }
-          }}
-        >
-          <section
-            className="admin-editor-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="admin-editor-title"
-          >
+        <AdminDialog titleId="admin-editor-title" onDismiss={dismissEditor}>
+          <section className="admin-editor-modal">
             <header className="admin-editor-header">
               <div>
                 <p className="admin-kicker">
@@ -1398,7 +1429,8 @@ export function AdminSite() {
               <button
                 className="admin-icon-button"
                 type="button"
-                onClick={closeEditor}
+                onClick={dismissEditor}
+                disabled={saving}
                 aria-label="Close editor"
               >
                 <X size={20} />
@@ -1409,7 +1441,7 @@ export function AdminSite() {
               className="admin-editor-form"
               onSubmit={saveProduct}
             >
-              <div className="admin-editor-layout">
+              <div className="admin-editor-layout" inert={saving}>
                 <div className="admin-editor-fields">
                   <div className="admin-form-grid">
                     <label className="admin-form-field admin-field-full">
@@ -1470,11 +1502,9 @@ export function AdminSite() {
                         )}
                       </select>
 
-                      <small>
-                        Choose Sarees or Off Sarees to place
-                        this product in the matching section
-                        of the Sarees collection.
-                      </small>
+                      {categoriesLoaded && !availableCategories.length && !draft.category && (
+                        <small>Add a category in Manage categories before creating a product.</small>
+                      )}
                     </label>
 
                     <label className="admin-form-field">
@@ -1600,23 +1630,20 @@ export function AdminSite() {
 
                   <div
                     className={`admin-image-preview ${
-                      imagePreview ? 'has-image' : ''
+                      imagePreview && brokenPreview !== imagePreview ? 'has-image' : ''
                     }`}
                   >
-                    {imagePreview ? (
+                    {imagePreview && brokenPreview !== imagePreview ? (
                       <img
                         key={imagePreview}
                         src={imagePreview}
                         alt="Product preview"
-                        onError={event => {
-                          event.currentTarget.style.display =
-                            'none';
-                        }}
+                        onError={() => setBrokenPreview(imagePreview)}
                       />
                     ) : (
                       <div>
                         <ImagePlus size={30} />
-                        <span>Image preview</span>
+                        <span>{imagePreview ? 'Image preview unavailable' : 'Image preview'}</span>
                       </div>
                     )}
                   </div>
@@ -1631,11 +1658,10 @@ export function AdminSite() {
                     <input
                       type="file"
                       accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
-                      onChange={event =>
-                        chooseImage(
-                          event.target.files?.[0],
-                        )
-                      }
+                      onChange={event => {
+                        chooseImage(event.currentTarget.files?.[0]);
+                        event.currentTarget.value = '';
+                      }}
                     />
                   </label>
 
@@ -1666,7 +1692,8 @@ export function AdminSite() {
                 <button
                   type="button"
                   className="admin-secondary-button"
-                  onClick={closeEditor}
+                  onClick={dismissEditor}
+                  disabled={saving}
                 >
                   Cancel
                 </button>
@@ -1674,7 +1701,7 @@ export function AdminSite() {
                 <button
                   className="admin-primary-button"
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || categoriesLoading}
                 >
                   {saving
                     ? 'Saving product…'
@@ -1687,28 +1714,12 @@ export function AdminSite() {
               </footer>
             </form>
           </section>
-        </div>
+        </AdminDialog>
       )}
 
       {categoryEditorOpen && (
-        <div
-          className="admin-modal-backdrop"
-          role="presentation"
-          onMouseDown={event => {
-            if (
-              event.target === event.currentTarget &&
-              !categorySaving
-            ) {
-              setCategoryEditorOpen(false);
-            }
-          }}
-        >
-          <section
-            className="admin-editor-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="admin-category-title"
-          >
+        <AdminDialog titleId="admin-category-title" onDismiss={dismissCategories}>
+          <section className="admin-editor-modal">
             <header className="admin-editor-header">
               <div>
                 <p className="admin-kicker">
@@ -1725,7 +1736,7 @@ export function AdminSite() {
               <button
                 className="admin-icon-button"
                 type="button"
-                onClick={() => setCategoryEditorOpen(false)}
+                onClick={dismissCategories}
                 aria-label="Close categories"
                 disabled={categorySaving}
               >
@@ -1737,7 +1748,7 @@ export function AdminSite() {
               className="admin-editor-form"
               onSubmit={saveCategory}
             >
-              <div className="admin-form-grid">
+              <div className="admin-form-grid" inert={categorySaving}>
                 <label className="admin-form-field admin-field-full">
                   Category name
                   <input
@@ -1773,6 +1784,18 @@ export function AdminSite() {
                 </div>
               )}
 
+              {categoryNotice && <div className="admin-success" role="status">{categoryNotice}</div>}
+              {categoriesLoading && <p role="status">Loading categories…</p>}
+              {!categoriesLoading && !categoriesLoaded && (
+                <button
+                  className="admin-secondary-button"
+                  type="button"
+                  onClick={() => void refreshCategories()}
+                >
+                  Retry categories
+                </button>
+              )}
+
               <div className="admin-table-scroll">
                 <table className="admin-product-table">
                   <thead>
@@ -1799,6 +1822,7 @@ export function AdminSite() {
                               type="button"
                               title={`Edit ${category.name}`}
                               aria-label={`Edit ${category.name}`}
+                              disabled={categorySaving || categoriesLoading || !categoriesLoaded}
                               onClick={() => openCategoryEditor(category)}
                             >
                               <Edit3 size={16} />
@@ -1812,8 +1836,8 @@ export function AdminSite() {
                                   : `Delete ${category.name}`
                               }
                               aria-label={`Delete ${category.name}`}
-                              disabled={category.product_count > 0}
-                              onClick={() => void deleteCategory(category)}
+                              disabled={categorySaving || categoriesLoading || !categoriesLoaded || category.product_count > 0}
+                              onClick={() => setConfirmation({ kind: 'category', item: category })}
                             >
                               <Trash2 size={16} />
                             </button>
@@ -1829,10 +1853,7 @@ export function AdminSite() {
                 <button
                   type="button"
                   className="admin-secondary-button"
-                  onClick={() => {
-                    setCategoryEditorOpen(false);
-                    setEditingCategory(null);
-                  }}
+                  onClick={dismissCategories}
                   disabled={categorySaving}
                 >
                   Done
@@ -1840,7 +1861,7 @@ export function AdminSite() {
                 <button
                   className="admin-primary-button"
                   type="submit"
-                  disabled={categorySaving}
+                  disabled={categorySaving || categoriesLoading || !categoriesLoaded}
                 >
                   {categorySaving
                     ? 'Saving…'
@@ -1852,7 +1873,49 @@ export function AdminSite() {
               </footer>
             </form>
           </section>
-        </div>
+        </AdminDialog>
+      )}
+      {confirmation && (
+        <AdminDialog
+          titleId="admin-confirm-title"
+          onDismiss={() => setConfirmation(null)}
+          compact
+        >
+          <section className="admin-editor-modal admin-confirm-modal">
+            <header className="admin-editor-header">
+              <div>
+                <h2 id="admin-confirm-title">
+                  {confirmation.kind === 'product' ? 'Archive product?' : 'Delete category?'}
+                </h2>
+                <p>
+                  {confirmation.kind === 'product'
+                    ? `“${confirmation.item.name}” will be hidden from the storefront. You can restore it as a draft.`
+                    : `“${confirmation.item.name}” will be removed from the category list and the storefront.`}
+                </p>
+              </div>
+            </header>
+            <footer className="admin-editor-footer">
+              <button
+                type="button"
+                className="admin-secondary-button"
+                onClick={() => setConfirmation(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="admin-primary-button"
+                onClick={() => {
+                  setConfirmation(null);
+                  if (confirmation.kind === 'product') void archiveProduct(confirmation.item);
+                  else void deleteCategory(confirmation.item);
+                }}
+              >
+                {confirmation.kind === 'product' ? 'Archive product' : 'Delete category'}
+              </button>
+            </footer>
+          </section>
+        </AdminDialog>
       )}
     </main>
   );
