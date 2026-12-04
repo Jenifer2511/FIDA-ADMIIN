@@ -3,7 +3,7 @@ export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_SOURCE_BYTES = 10 * 1024 * 1024;
 export const SUPPORTED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'];
 
-export async function prepareImage(file: File): Promise<File> {
+export function validateImageFile(file: File) {
   if (!SUPPORTED_IMAGE_TYPES.includes(file.type.toLowerCase())) {
     throw new Error('Choose a JPG, PNG, WebP, GIF or AVIF image.');
   }
@@ -14,6 +14,10 @@ export async function prepareImage(file: File): Promise<File> {
   if (file.size > MAX_IMAGE_BYTES && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type.toLowerCase())) {
     throw new Error('GIF and AVIF files must be no larger than 2 MB.');
   }
+}
+
+export async function prepareImage(file: File): Promise<File> {
+  validateImageFile(file);
   const objectUrl = URL.createObjectURL(file);
   try {
     const image = new Image();

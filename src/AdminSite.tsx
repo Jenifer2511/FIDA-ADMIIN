@@ -27,8 +27,7 @@ import {
   fileToBase64,
   prepareImage,
   SUPPORTED_IMAGE_TYPES,
-  MAX_SOURCE_BYTES,
-  MAX_IMAGE_BYTES,
+  validateImageFile,
 } from './image-upload';
 
 import './admin-site.css';
@@ -45,7 +44,7 @@ type ProductDraft = {
 };
 
 type View = 'all' | 'published' | 'drafts' | 'archived';
-type Category = { id: string; name: string; parent: 'women' | 'accessories'; product_count: number };
+type Category = { id: string; name: string; parent: 'women' | 'accessories'; product_count: number; thumbnail?: string | null };
 
 const TOKEN_KEY = 'fida_admin_session';
 
@@ -186,7 +185,15 @@ function readCategory(data: unknown): Category {
   if (!Number.isSafeInteger(productCount) || productCount < 0) {
     throw new Error('The FIDA API returned an invalid category product count.');
   }
-  return { id: category.id, name: category.name, parent: category.parent, product_count: productCount };
+  return {
+    id: category.id,
+    name: category.name,
+    parent: category.parent,
+    product_count: productCount,
+    thumbnail: typeof category.thumbnail === 'string' && category.thumbnail.startsWith('/api/category-thumbnail?')
+      ? category.thumbnail
+      : category.thumbnail === null ? null : undefined,
+  };
 }
 
 function AdminDialog({
@@ -406,6 +413,9 @@ function AdminDashboard({
   const [categoryName, setCategoryName] = useState('');
   const [categoryParent, setCategoryParent] = useState<Category['parent']>('women');
   const [categoryError, setCategoryError] = useState('');
+  const [categoryThumbnailFile, setCategoryThumbnailFile] = useState<File | null>(null);
+  const [categoryThumbnailPreview, setCategoryThumbnailPreview] = useState('');
+  const [removeCategoryThumbnail, setRemoveCategoryThumbnail] = useState(false);
   const [draft, setDraft] = useState<ProductDraft>(emptyDraft);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [brokenPreview, setBrokenPreview] = useState('');
@@ -430,6 +440,16 @@ function AdminDashboard({
 
     return () => URL.revokeObjectURL(url);
   }, [imageFile, draft.image]);
+
+  useEffect(() => {
+    if (!categoryThumbnailFile) {
+      setCategoryThumbnailPreview('');
+      return;
+    }
+    const url = URL.createObjectURL(categoryThumbnailFile);
+    setCategoryThumbnailPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [categoryThumbnailFile]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -525,18 +545,27 @@ function AdminDashboard({
       const path = editingCategory
         ? `/api/categories?id=${encodeURIComponent(editingCategory.id)}`
         : '/api/categories';
+      const file = categoryThumbnailFile ? await prepareImage(categoryThumbnailFile) : null;
+      const thumbnail = file
+        ? { imageData: await fileToBase64(file), imageMimeType: file.type.toLowerCase() }
+        : removeCategoryThumbnail ? null : undefined;
       const category = readCategory(await request<unknown>(path, {
         method: editingCategory ? 'PUT' : 'POST',
-        body: JSON.stringify({ name, parent: categoryParent }),
+        body: JSON.stringify({ name, parent: categoryParent, thumbnail }),
       }));
-
       setCategories(current => [
         ...current.filter(item => item.id !== (editingCategory?.id ?? category.id)),
         category,
       ].sort((a, b) => a.parent.localeCompare(b.parent) || a.name.localeCompare(b.name)));
+      if ((file && !category.thumbnail) || (removeCategoryThumbnail && category.thumbnail !== null)) {
+        setEditingCategory(category);
+        throw new Error('The category was saved, but the backend did not confirm the thumbnail change. Check the backend deployment.');
+      }
       setCategoryName('');
       setCategoryParent('women');
       setEditingCategory(null);
+      setCategoryThumbnailFile(null);
+      setRemoveCategoryThumbnail(false);
       setCategoryNotice(`“${category.name}” ${editingCategory ? 'updated' : 'added'}.`);
 
       if (editingCategory) {
@@ -557,6 +586,8 @@ function AdminDashboard({
     setEditingCategory(category ?? null);
     setCategoryName(category?.name ?? '');
     setCategoryParent(category?.parent ?? 'women');
+    setCategoryThumbnailFile(null);
+    setRemoveCategoryThumbnail(false);
     setCategoryNotice('');
     if (categoriesLoaded) setCategoryError('');
     setCategoryEditorOpen(true);
@@ -584,6 +615,8 @@ function AdminDashboard({
         setEditingCategory(null);
         setCategoryName('');
         setCategoryParent('women');
+        setCategoryThumbnailFile(null);
+        setRemoveCategoryThumbnail(false);
       }
       setCategoryNotice(`“${category.name}” category deleted.`);
     } catch (reason) {
@@ -632,29 +665,10 @@ function AdminDashboard({
   function chooseImage(file?: File) {
     if (!file) return;
 
-    if (
-      !SUPPORTED_IMAGE_TYPES.includes(file.type.toLowerCase())
-    ) {
-      setError('Choose a JPG, PNG, WebP, GIF or AVIF image.');
-      return;
-    }
-
-    if (!file.size || file.size > MAX_SOURCE_BYTES) {
-      setError(
-        'Choose a non-empty image no larger than 10 MB.',
-      );
-      return;
-    }
-
-    if (
-      ['image/gif', 'image/avif'].includes(
-        file.type.toLowerCase(),
-      ) &&
-      file.size > MAX_IMAGE_BYTES
-    ) {
-      setError(
-        'GIF and AVIF files must be no larger than 2 MB.',
-      );
+    try {
+      validateImageFile(file);
+    } catch (reason) {
+      setError(errorMessage(reason, 'Choose a valid product image.'));
       return;
     }
 
@@ -878,6 +892,10 @@ function AdminDashboard({
       ? categories.map(category => category.name)
       : [...categorySuggestions, ...products.map(product => product.category)],
   ));
+
+  const categoryThumbnail = categoryThumbnailFile
+    ? categoryThumbnailPreview
+    : !removeCategoryThumbnail && editingCategory?.thumbnail ? apiUrl(editingCategory.thumbnail) : '';
 
   const productActionsBusy = loading || saving || Boolean(busyId);
   const dismissEditor = () => {
@@ -1734,7 +1752,7 @@ function AdminDashboard({
               className="admin-editor-form"
               onSubmit={saveCategory}
             >
-              <div className="admin-form-grid" inert={categorySaving}>
+              <div className="admin-form-grid admin-category-fields" inert={categorySaving}>
                 <label className="admin-form-field admin-field-full">
                   Category name
                   <input
@@ -1761,6 +1779,52 @@ function AdminDashboard({
                     <option value="accessories">Accessories</option>
                   </select>
                 </label>
+                <div className="admin-field-full admin-category-thumbnail-field">
+                  {categoryThumbnail ? (
+                    <img className="admin-category-thumbnail-preview" src={categoryThumbnail} alt="Category thumbnail preview" />
+                  ) : (
+                    <div className="admin-category-thumbnail-preview" aria-hidden="true"><ImagePlus size={24} /></div>
+                  )}
+                  <div>
+                    <label className="admin-upload-button">
+                      <Upload size={16} />
+                      {categoryThumbnail ? 'Replace thumbnail' : 'Upload thumbnail'}
+                      <input
+                        type="file"
+                        aria-label="Category thumbnail"
+                        accept={SUPPORTED_IMAGE_TYPES.join(',')}
+                        onChange={event => {
+                          const file = event.currentTarget.files?.[0];
+                          event.currentTarget.value = '';
+                          if (!file) return;
+                          try {
+                            validateImageFile(file);
+                            setCategoryError('');
+                            setCategoryThumbnailFile(file);
+                            setRemoveCategoryThumbnail(false);
+                          } catch (reason) {
+                            setCategoryError(errorMessage(reason, 'Choose a valid category thumbnail.'));
+                          }
+                        }}
+                      />
+                    </label>
+                    {categoryThumbnailFile && <p className="admin-upload-file">{categoryThumbnailFile.name}</p>}
+                    {(categoryThumbnailFile || editingCategory?.thumbnail) && (
+                      <button
+                        className="admin-secondary-button admin-thumbnail-reset"
+                        type="button"
+                        onClick={() => {
+                          if (categoryThumbnailFile) setCategoryThumbnailFile(null);
+                          else setRemoveCategoryThumbnail(!removeCategoryThumbnail);
+                          setCategoryError('');
+                        }}
+                      >
+                        {categoryThumbnailFile ? 'Discard selected image' : removeCategoryThumbnail ? 'Keep current thumbnail' : 'Remove thumbnail'}
+                      </button>
+                    )}
+                    {removeCategoryThumbnail && <p className="admin-upload-tip">The thumbnail will be removed when you save.</p>}
+                  </div>
+                </div>
               </div>
 
               {categoryError && (
@@ -1795,7 +1859,14 @@ function AdminDashboard({
                   <tbody>
                     {categories.map(category => (
                       <tr key={category.id}>
-                        <td>{category.name}</td>
+                        <td>
+                          <div className="admin-category-name">
+                            {category.thumbnail && (
+                              <img className="admin-category-thumbnail" src={apiUrl(category.thumbnail)} alt="" loading="lazy" />
+                            )}
+                            {category.name}
+                          </div>
+                        </td>
                         <td>
                           {category.parent === 'women'
                             ? 'Women’s Wear'

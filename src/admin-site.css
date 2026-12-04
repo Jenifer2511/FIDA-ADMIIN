@@ -1666,3 +1666,38 @@
   color: #987343;
   background: #fdf8ef;
 }
+.admin-category-fields {
+  padding: 22px clamp(16px, 4vw, 28px);
+}
+
+.admin-category-thumbnail-field,
+.admin-category-name {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.admin-category-thumbnail-preview,
+.admin-category-thumbnail {
+  flex: none;
+  border-radius: 4px;
+  object-fit: cover;
+  background: #f4eee6;
+}
+
+.admin-category-thumbnail-preview {
+  display: grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  color: #8e7563;
+}
+
+.admin-category-thumbnail {
+  width: 42px;
+  height: 42px;
+}
+
+.admin-thumbnail-reset {
+  margin-top: 8px;
+}
